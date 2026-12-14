@@ -4,10 +4,29 @@ import hashlib
 import http.client
 import io
 import ssl
+import struct
 import unittest
+import zlib
 from unittest.mock import Mock, patch
 
 import probes as p
+
+
+def png():
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">2I5B", 1, 1, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"\0\x23\x45\x67")) + chunk(b"IEND", b""))
+
+
+def avatar(data=None):
+    return response(data=png() if data is None else data, headers="Content-Type: image/png\r\n")
+
+
+def badge(label="3"):
+    data = f'<svg xmlns="http://www.w3.org/2000/svg"><text>{label}</text></svg>'
+    return response(data=data.encode(), headers="Content-Type: image/svg+xml; charset=UTF-8\r\n")
 
 
 def response(code=200, data=b"", headers="", length=None):
@@ -76,12 +95,76 @@ class ProbeTests(unittest.TestCase):
         raw = response(302, headers=f"Location: {p._RAW}\r\n")
         image = b"small-image"
         with patch.dict(p._IMAGE, sha256=hashlib.sha256(image).hexdigest()):
-            result = self.check(response(), raw, response(data=image), url=url)
+            result = self.check(response(), avatar(), avatar(), badge(), raw, response(data=image), url=url)
             self.assertTrue(result.ok)
+            self.assertEqual(list(result.resource_ms), ["avatar", "badge", "raw"])
             self.assertGreater(result.size, len(image))
-            self.assertEqual(self.check(response(), response(data=b"bad"), url=url).reason, "integrity")
+            self.assertEqual([call.args[0] for call in self.conn.set_tunnel.call_args_list],
+                             ["github.com", "avatars.githubusercontent.com", "camo.githubusercontent.com",
+                              "github.com", "raw.githubusercontent.com"])
+            self.assertIn("s=32", self.conn.request.call_args_list[1].args[1])
+            self.assertIn("s=64", self.conn.request.call_args_list[2].args[1])
+            self.assertEqual(self.check(response(), avatar(), avatar(), badge(), response(data=b"bad"),
+                                        url=url).detail, "raw-integrity-200")
         unsafe = response(302, headers="Location: https://unexpected.example/test\r\n")
-        self.assertEqual(self.check(response(), unsafe, url=url).reason, "redirect")
+        got = self.check(response(), avatar(), avatar(), badge(), unsafe, url=url)
+        self.assertEqual(got.reason, "redirect")
+
+    def test_icon_round_checks_mutable_images_without_fetching_raw(self):
+        url = "https://github.com/robots.txt"
+        for label in ("5", "6"):
+            got = self.check(response(), avatar(), badge(label), url=url, quick=True)
+            self.assertTrue(got.ok)
+            self.assertEqual(list(got.resource_ms), ["avatar", "badge"])
+        self.assertEqual(self.connect.call_count, 6)
+        self.assertIn("s=32", self.conn.request.call_args_list[1].args[1])
+        self.assertLess(p.estimate(url, quick=True), p.estimate(url))
+        self.assertGreater(p.estimate(url, quick=True), got.size)
+
+    def test_avatar_needs_complete_png_and_correct_mime(self):
+        url = "https://github.com/robots.txt"
+        image = png()
+        for bad in (avatar(b"<html>"), avatar(image[:-1]), avatar(image + b"x"),
+                    avatar(image[:40] + b"!" + image[41:]),
+                    response(data=image, headers="Content-Type: text/plain\r\n")):
+            result = self.check(response(), bad, url=url)
+            self.assertFalse(result.ok)
+            self.assertEqual(result.detail, "avatar-integrity-200")
+        oversized = response(length=p._ICON_LIMIT + 1)
+        self.assertEqual(self.check(response(), oversized, url=url).detail, "avatar-limit-200")
+
+    def test_avatar_sizes_share_the_first_url_and_reopen_on_server_close(self):
+        url = "https://github.com/"
+        self.check(response(), response(503), url=url, quick=True)
+        small = self.conn.request.call_args.args[1]
+        closed = response(data=png(), headers="Content-Type: image/png\r\nConnection: close\r\n")
+        r = self.check(response(), closed, response(503), url=url)
+        self.assertEqual(self.conn.request.call_args_list[-2].args[1], small)
+        self.assertIn("s=64", self.conn.request.call_args.args[1])
+        self.assertEqual(self.connect.call_count, 5)
+        self.assertEqual(r.detail, "avatar-status-503")
+
+    def test_badge_rejects_wrong_content_and_rate_limit(self):
+        url = "https://github.com/"
+        for body in (b"<svg", b"<html>oops</html>", b'<!DOCTYPE svg><svg/>', b"<svg/>"):
+            bad = response(data=body, headers="Content-Type: image/svg+xml\r\n")
+            result = self.check(response(), avatar(), avatar(), bad, url=url)
+            self.assertEqual(result.detail, "badge-integrity-200")
+        limited = self.check(response(), avatar(), avatar(), response(429), url=url)
+        self.assertEqual(limited.status, 200)
+        self.assertEqual(limited.detail, "badge-status-429")
+
+    def test_primary_status_does_not_bypass_github_images(self):
+        got = self.check(response(302), response(403), url="https://github.com/", expected="200/302")
+        self.assertEqual(got.detail, "avatar-status-403")
+
+    def test_avatar_and_badge_require_the_selected_route(self):
+        for extra, stage in (([], "avatar"), ([avatar(), avatar()], "badge")):
+            route = Mock(side_effect=[True] * (2 if extra else 1) + [False])
+            got = self.check(response(), *extra, url="https://github.com/", route=route)
+            self.assertFalse(got.ok)
+            self.assertEqual(got.detail, stage + "-route")
+            self.assertFalse(got.route_ok)
 
     def test_incomplete_and_large_downloads(self):
         extra = {"example.org": {"url": "https://cdn.example.org/x", "sha256": "a" * 64}}
@@ -100,8 +183,9 @@ class ProbeTests(unittest.TestCase):
 
     def test_github_requires_raw_route_too(self):
         redirect = response(302, headers=f"Location: {p._RAW}\r\n")
-        route = Mock(side_effect=[True, True, False])
-        got = self.check(response(), redirect, url="https://github.com/robots.txt", route=route)
+        route = Mock(side_effect=[True, True, True, True, False])
+        got = self.check(response(), avatar(), avatar(), badge(), redirect,
+                         url="https://github.com/robots.txt", route=route)
         self.assertEqual(got.reason, "route")
         self.assertEqual(route.call_args.args[1], "raw.githubusercontent.com")
 

@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import clashpicker as cp
 from mihomo import Node, Service, Snapshot
@@ -201,6 +201,155 @@ class PickerTests(unittest.TestCase):
         self.picker.cycle(self.api, self.s)
         self.assertEqual(self.probe.call_count, 6)
         self.assertFalse(self.db.blocked("two"))
+
+    def github(self):
+        self.api.data.services = {"one": self.api.data.services["one"]}
+        self.api.data.services["one"].url = "https://github.com/robots.txt"
+        return self.api.snapshot().services["one"]
+
+    def test_github_resource_route_cannot_fall_back_to_main_head(self):
+        s = self.github()
+        s.general = True
+        self.api.chain = lambda *args: ("DIRECT",)
+        self.api.check_group = Mock(return_value=True)
+
+        def bypass(*args, route, **kwargs):
+            return Result(False, reason="route", stage="badge", route_ok=route(1, "camo.example"))
+
+        self.probe.side_effect = bypass
+        snap = self.api.snapshot()
+        for port in (12345, 0):
+            snap.port = port
+            outcome = cp.Picker.verify(self.picker, self.api, snap, s, s.nodes["x"])
+            self.assertEqual(outcome, "unverified")
+        self.assertEqual(self.probe.call_count, 1)
+        self.api.check_group.assert_not_called()
+        self.assertEqual(self.db.summary("one", "x")["24h"]["count"], 0)
+
+    def test_shared_badge_failure_preserves_pin_and_cooldowns(self):
+        s = self.github()
+        self.picker.apply(self.api, s, ["x"])
+        s = self.api.snapshot().services["one"]
+        self.probe.side_effect = lambda *a, **k: Result(
+            False, 350, 1234, "status", stage="badge", resource_status=429)
+        self.assertEqual(self.picker.cycle(self.api, s), (60, 0))
+        self.assertEqual(self.probe.call_count, 6)
+        self.assertEqual(self.api.selected, [("one", "x")])
+        self.assertFalse(self.db.blocked("one"))
+        self.assertEqual(self.db.raw_used(), 6 * 1234)
+        self.assertEqual(self.db.summary("one", "x")["24h"]["count"], 0)
+
+    def test_one_broken_avatar_is_cooled_and_replaced(self):
+        s = self.github()
+
+        def check(port, *args, **kwargs):
+            if port == 0:  # dummy_core assigns the incumbent port zero.
+                return Result(False, 1700, 100, "timeout", stage="avatar")
+            return Result(True, 500, 100)
+
+        self.probe.side_effect = check
+        self.picker.cycle(self.api, s)
+        self.assertEqual(self.probe.call_count, 4)
+        self.assertEqual(self.api.selected, [("one", "y")])
+        self.assertEqual(set(self.db.blocked("one")), {"x"})
+        self.assertFalse(self.db.blocked("two"))
+        reasons = self.db.db.execute("SELECT reason FROM samples WHERE node='x'").fetchall()
+        self.assertEqual(reasons, [("avatar-timeout",)] * 2)
+
+    def test_first_pass_beats_flaky_node_without_cooldown(self):
+        s = self.github()
+        first = [True]
+
+        def check(port, *args, **kwargs):
+            if port == 0 and first:
+                first.pop()
+                return Result(False, 1700, 100, "network", stage="badge")
+            return Result(True, 50 if port == 0 else 1800, 100)
+
+        self.probe.side_effect = check
+        self.picker.cycle(self.api, s)
+        self.assertEqual(self.api.selected, [("one", "y")])
+        self.assertFalse(self.db.blocked("one"))
+
+    def test_image_verification_cooldown_requires_verified_alternative(self):
+        s = self.github()
+        self.check.side_effect = ["image-failed", "image-failed"]
+        self.picker.apply(self.api, s, ["y", "x"])
+        self.assertFalse(self.db.blocked("one"))
+        self.check.side_effect = ["image-failed", "ok"]
+        self.picker.apply(self.api, s, ["y", "x"])
+        self.assertEqual(set(self.db.blocked("one")), {"y"})
+
+    def test_shared_image_failures_rotate_to_untried_slower_candidate(self):
+        self.github()
+        live = self.api.data.services["one"]
+        live.nodes["slow"] = Node("slow", "source", "slow", {}, 500)
+        self.picker.apply(self.api, self.api.snapshot().services["one"], ["x"])
+        seen = []
+
+        @contextmanager
+        def named_core(core, nodes):
+            seen.append(set(nodes))
+            yield {name: name for name in nodes}
+
+        def check(port, *args, **kwargs):
+            if port == "slow":
+                return Result(True, 2000, 1000)
+            return Result(False, 1800, 100, "timeout", stage="avatar")
+
+        self.probe.side_effect = check
+        with patch.object(cp, "isolated_core", named_core):
+            for _ in range(2):
+                self.picker.cycle(self.api, self.api.snapshot().services["one"])
+        self.assertEqual(seen, [{"x", "y", "z"}, {"x", "slow"}])
+        self.assertEqual(self.api.selected, [("one", "x"), ("one", "slow")])
+        self.assertNotIn("one", self.picker.image_tried)
+        self.assertEqual(set(self.db.blocked("one")), {"x"})
+
+    def test_pre_attestation_image_tls_failure_tries_next_without_penalty(self):
+        s = self.github()
+        self.check.side_effect = lambda *args: cp.Picker.verify(self.picker, *args)
+        self.probe.side_effect = [
+            Result(False, 1400, 100, "tls", stage="badge"),
+            Result(False, 1300, 100, "tls", stage="badge"),
+            Result(True, 400, 100, route_ok=True)]
+        self.picker.apply(self.api, s, ["y", "z"])
+        self.assertEqual(self.api.selected, [("one", "y"), ("one", "z")])
+        self.assertFalse(self.db.blocked("one"))
+        self.assertEqual(self.db.summary("one", "y")["24h"]["count"], 0)
+
+    def test_image_watch_uses_current_route_and_expedites_on_failure(self):
+        self.github()
+        self.picker.step(self.api)
+        self.assertIn("one", self.picker.image_due)
+        plan = self.picker.plan["one"]
+        self.picker.image_due["one"] = 0
+        self.probe.reset_mock()
+        self.picker.step(self.api)
+        self.probe.assert_not_called()
+        self.assertTrue(self.check.call_args.kwargs["quick"])
+        self.assertEqual(self.picker.plan["one"], plan)
+        self.picker.image_due["one"] = 0
+        self.check.return_value = "image-failed"
+        self.picker.step(self.api)
+        self.assertEqual(self.picker.plan["one"][1:], (0, 0))
+        self.assertEqual(self.api.selected, [("one", "x")])
+        self.assertFalse(self.db.blocked("one"))
+        self.api.select("one", "z")
+        self.picker.step(self.api)
+        self.probe.assert_not_called()
+        self.assertNotIn("one", self.picker.image_due)
+        self.assertEqual(self.api.selected[-1], ("one", "z"))
+
+    def test_image_watch_reserves_budget_for_full_check(self):
+        self.github()
+        self.picker.step(self.api)
+        self.picker.image_due["one"] = 0
+        self.check.reset_mock()
+        self.picker.limit = self.db.used() + 100000
+        self.picker.step(self.api)
+        self.check.assert_not_called()
+        self.assertEqual(self.api.selected, [("one", "x")])
 
     def test_steady_backoff_and_quick_failure_recheck(self):
         self.assertEqual(self.picker.cycle(self.api, self.s), (120, 1))
