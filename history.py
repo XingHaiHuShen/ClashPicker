@@ -5,7 +5,7 @@ import re
 import sqlite3
 import time
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timedelta
 
 DAY = 86400
 
@@ -45,6 +45,9 @@ class History:
                 size INTEGER, cost REAL, kind TEXT, reason TEXT, peak INTEGER);
             CREATE INDEX IF NOT EXISTS samples_time ON samples(ts);
             CREATE INDEX IF NOT EXISTS samples_node ON samples(service,node,ts);
+            CREATE TABLE IF NOT EXISTS source_usage (
+                day TEXT NOT NULL, source TEXT NOT NULL, count INTEGER NOT NULL,
+                raw_bytes INTEGER NOT NULL, weighted_bytes REAL NOT NULL, PRIMARY KEY(day,source));
             CREATE TABLE IF NOT EXISTS cooldown (
                 service TEXT, node TEXT, strikes INTEGER, until REAL, PRIMARY KEY(service,node));
             CREATE TABLE IF NOT EXISTS switches (
@@ -61,16 +64,28 @@ class History:
             self.db.execute("DELETE FROM samples WHERE ts < ?", cutoff)
             self.db.execute("DELETE FROM switches WHERE ts < ?", cutoff)
             self.db.execute("DELETE FROM cooldown WHERE until < ?", cutoff)
+            first_day = datetime.fromtimestamp(now).date() - timedelta(days=29)
+            self.db.execute("DELETE FROM source_usage WHERE day < ?", (first_day.isoformat(),))
             self.prune_at = now + 3600
 
     def record(self, service, node, *, ok, latency=None, elapsed=None, size=0, cost=1.0,
-               kind="probe", reason="", now=None):
+               kind="probe", reason="", source="", now=None):
         now = _now(now)
+        size, cost = max(0, size), max(0, cost)
+        day = datetime.fromtimestamp(now).date().isoformat()
         with self.db:
             self._prune(now)
+            # Keep the original samples layout so older releases can still write to this DB.
             self.db.execute("INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                            (now, service, node, int(ok), latency, elapsed, max(0, size),
-                             max(0, cost), kind, reason, _peak(now)))
+                            (now, service, node, int(ok), latency, elapsed, size,
+                             cost, kind, reason, _peak(now)))
+            self.db.execute("""
+                INSERT INTO source_usage(day,source,count,raw_bytes,weighted_bytes)
+                VALUES (?,?,1,?,?)
+                ON CONFLICT(day,source) DO UPDATE SET count=count+1,
+                    raw_bytes=raw_bytes+excluded.raw_bytes,
+                    weighted_bytes=weighted_bytes+excluded.weighted_bytes""",
+                (day, source or "", size, size * cost))
 
     def switch(self, service, old, new, reason, now=None):
         now = _now(now)
@@ -110,6 +125,14 @@ class History:
 
     def raw_used(self, now=None):
         return self._usage(now)[1]
+
+    def usage_by_source(self, now=None):
+        """Totals for this local date. Legacy samples lack sources and are not backfilled."""
+        day = datetime.fromtimestamp(_now(now)).date().isoformat()
+        rows = self.db.execute("SELECT source,count,raw_bytes,weighted_bytes FROM source_usage WHERE day=?",
+                               (day,))
+        return {source: dict(count=count, raw_bytes=raw, weighted_bytes=weighted)
+                for source, count, raw, weighted in rows}
 
     def summary(self, service, node, now=None):
         now = _now(now)

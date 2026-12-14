@@ -1,7 +1,9 @@
 """Offline policy tests. No network or running Clash instance."""
 
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -32,6 +34,48 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(self.h.raw_used(self.now), 400)
         self.assertEqual(self.h.summary("A", "N", self.now)["30d"]["count"], 0)
         self.assertEqual(self.h.blocked("A", self.now), {})
+
+    def test_daily_source_estimates_include_retries_and_missing_source(self):
+        midnight = datetime(2026, 6, 17).timestamp()
+        self.h.record("A", "N", ok=True, size=32, source="one", now=midnight - 1)
+        self.h.record("A", "N", ok=True, size=180, cost=1.5, source="one", now=midnight)
+        self.h.record("B", "X", ok=False, size=30, cost=.5, kind="usage", source="one", now=self.now)
+        self.h.record("A", "Y", ok=True, size=250, cost=0, source="two", now=self.now)
+        self.h.record("B", "Z", ok=True, size=10, now=self.now)
+        self.assertEqual(self.h.usage_by_source(midnight - 1),
+                         {"one": dict(count=1, raw_bytes=32, weighted_bytes=32)})
+        sources = self.h.usage_by_source(self.now)
+        self.assertEqual(sources, {"one": dict(count=2, raw_bytes=210, weighted_bytes=285),
+                                   "two": dict(count=1, raw_bytes=250, weighted_bytes=0),
+                                   "": dict(count=1, raw_bytes=10, weighted_bytes=10)})
+        self.assertEqual(sum(v["raw_bytes"] for v in sources.values()), self.h.raw_used(self.now))
+        self.assertEqual(sum(v["weighted_bytes"] for v in sources.values()), self.h.used(self.now))
+
+    def test_daily_source_retention(self):
+        for age in (30, 29, 0):
+            self.h.record("A", "N", ok=True, size=10, source="one", now=self.now - age * DAY)
+        self.assertEqual(self.h.usage_by_source(self.now - 30 * DAY), {})
+        self.assertEqual(self.h.usage_by_source(self.now - 29 * DAY)["one"]["count"], 1)
+
+    def test_source_usage_survives_upgrade_and_legacy_writes(self):
+        with tempfile.TemporaryDirectory(prefix="ClashPicker-test-", ignore_cleanup_errors=True) as d:
+            db = Path(d) / "legacy.db"
+            insert = "INSERT INTO samples VALUES (?, 'A', 'N', 1, 20, 30, 100, 2, 'probe', '', 1)"
+            with closing(sqlite3.connect(db)) as old, old:
+                old.execute("""CREATE TABLE samples (
+                    ts REAL, service TEXT, node TEXT, ok INTEGER, latency REAL, elapsed REAL,
+                    size INTEGER, cost REAL, kind TEXT, reason TEXT, peak INTEGER)""")
+                old.execute(insert, (self.now - 1,))
+            with closing(History(db)) as new:
+                self.assertEqual(new.used(self.now), 200)
+                self.assertEqual(new.usage_by_source(self.now), {})
+                new.record("A", "N", ok=True, source="one", size=50, now=self.now)
+            with closing(sqlite3.connect(db)) as old, old:
+                old.execute(insert, (self.now + 1,))
+            with closing(History(db)) as new:
+                self.assertEqual(new.used(self.now + 1), 450)
+                self.assertEqual(new.usage_by_source(self.now),
+                                 {"one": dict(count=1, raw_bytes=50, weighted_bytes=50)})
 
     def test_delayed_recovery_and_group_independence(self):
         now = self.now

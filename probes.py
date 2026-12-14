@@ -10,17 +10,25 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 import zlib
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cache
 from urllib.parse import urlsplit
 
 
+_SAMPLES = "71d3237a093b60a27601c20e9ee6c3e52154e8b1/samples/data/"
+_RAW = "https://raw.githubusercontent.com/opencv/opencv/" + _SAMPLES
 _IMAGE = {
-    "url": "https://github.com/opencv/opencv/raw/71d3237a093b60a27601c20e9ee6c3e52154e8b1/samples/data/tmpl.png",
+    "url": _RAW + "tmpl.png",
     "sha256": "ddb26d749566bc8e9b686a733459a47b219640cb4cb39e77f47fe48af9a51072",
     "size": 5911,
 }
-_RAW = _IMAGE["url"].replace("github.com/", "raw.githubusercontent.com/").replace("/raw/", "/")
+_LARGE = {
+    "url": "https://github.com/opencv/opencv/raw/" + _SAMPLES + "smarties.png",
+    "sha256": "ad3f751c053fdcf432687c1bc0e56a61a9119d2bb2ae29365f8aa6534fc77417",
+    "size": 90815,
+}
+_LARGE_RAW = _RAW + "smarties.png"
 _AVATAR = "https://avatars.githubusercontent.com/u/9919?s=64&v=4"
 _SMALL_AVATAR = "https://avatars.githubusercontent.com/u/6154722?s=32&v=4"
 # Public, signed Camo URL from the psf/requests README. The SVG itself changes.
@@ -73,25 +81,53 @@ def matches(status, expected):
     return not terms
 
 
-def _checks(url, extras):
-    u = urlsplit(url)
-    session = u.scheme == "https" and u.hostname == "chatgpt.com" and u.path == "/api/auth/session"
-    file = (extras or {}).get(u.hostname, _IMAGE if u.hostname == "github.com" else None)
-    return session, file
+def _https(u, host):
+    # Match the entire origin without parsing a potentially invalid custom port.
+    return u.scheme == "https" and u.netloc.lower() in (host, host + ":443")
 
 
 def github_images(url):
-    return urlsplit(url).hostname == "github.com"
+    return _https(urlsplit(url), "github.com")
 
 
-def estimate(url, deep=False, extras=None, *, quick=False):
-    """Planning allowance. Measurements use received bytes and estimated handshake overhead."""
-    session, file = _checks(url, extras)
-    total = (1 + _PULSES if deep else 1) * (16384 + (_SESSION_LIMIT if session else 0))
+def _stages(url, extras, quick, only):
+    """One ordered set of body limits for both planning and execution. Zero means HEAD."""
+    u = urlsplit(url)
+    session = (_https(u, "chatgpt.com") and u.path == "/api/auth/session"
+               and not u.query and not u.fragment)
+    stages = {"primary": _SESSION_LIMIT if session else 0}
     if github_images(url):
-        total += (2 if quick else 3) * (16384 + _ICON_LIMIT)
-    if file and not quick:
-        total += 32768 + (_IMAGE["size"] if file == _IMAGE else 1048576)
+        stages["avatar"] = _ICON_LIMIT
+        if not quick or only:
+            stages["avatar64"] = _ICON_LIMIT
+        stages["badge"] = _ICON_LIMIT
+        stages["raw"] = _IMAGE["size"]
+        if not quick or only:
+            stages["large"] = _LARGE["size"]
+    if (extras or {}).get(u.hostname):
+        stages["file"] = 1048576
+    if only and only not in stages:
+        raise ValueError("stage")
+    return {only: stages[only]} if only else stages
+
+
+def enhanced(url, extras=None):
+    """Only groups with a content check need our help beyond native delay testing."""
+    try:
+        stages = _stages(url, extras, False, "")
+    except ValueError:
+        return False
+    return len(stages) > 1 or bool(stages["primary"])
+
+
+def estimate(url, deep=False, extras=None, *, quick=False, only=""):
+    """Planning allowance. Measurements use received bytes and estimated handshake overhead."""
+    stages = _stages(url, extras, quick, only)
+    total = sum(16384 + limit for limit in stages.values())
+    if "large" in stages:  # Allow one exact redirect to raw.githubusercontent.com.
+        total += 16384
+    if deep and not only:
+        total += _PULSES * (16384 + stages["primary"])
     return total
 
 
@@ -140,18 +176,34 @@ class _Check:
     def __init__(self, port, timeout, route):
         self.port, self.route = port, route
         self.start = time.monotonic()
-        self.deadline = self.start + timeout
+        self.timeout = timeout
         self.idle = 0
         self.result = Result()
         self.conn = self.sock = None
-        self.timer = None
 
-    def arm(self):
-        if self.timer:
-            self.timer.cancel()
-        self.timer = threading.Timer(max(0, self.deadline - time.monotonic()), self.interrupt)
-        self.timer.daemon = True
-        self.timer.start()
+    @contextmanager
+    def window(self, stage=""):
+        """A fresh deadline per resource. Redirects share their resource's deadline."""
+        self.result.stage, self.result.resource_status = stage, 0
+        start = time.monotonic()
+        self.deadline = start + self.timeout
+        timer = threading.Timer(self.timeout, self.interrupt)
+        timer.daemon = True
+        timer.start()
+        try:
+            yield
+            self.remaining()
+            if stage:
+                self.result.resource_ms[stage] = (time.monotonic() - start) * 1000
+        except (OSError, http.client.HTTPException, _Reject):
+            # shutdown() can surface as EOF or a truncated response.
+            if self.result.route_ok is not False:
+                self.remaining()
+            raise
+        finally:
+            timer.cancel()
+            # An expired callback must never reach a socket opened by a later check.
+            timer.join()
 
     def remaining(self):
         left = self.deadline - time.monotonic()
@@ -231,81 +283,86 @@ class _Check:
                     raise _Reject("incomplete")
             return response.status, response.headers, data
 
-    def icon(self, stage, url, mime, validator, reuse=False):
-        self.result.stage, self.result.resource_status = stage, 0
-        start = time.monotonic()
+    def icon(self, url, mime, validator, reuse=False):
         code, headers, body = self.request(url, _ICON_LIMIT, reuse=reuse)
         if code != 200:
             raise _Reject("status")
         if headers.get_content_type() != mime or not validator(body):
             raise _Reject("integrity")
-        self.result.resource_ms[stage] = self.result.resource_ms.get(stage, 0) + (time.monotonic() - start) * 1000
 
-    def run(self, url, expected, deep, extras, quick):
+    def primary(self, url, expected, limit, deep):
         result = self.result
-        session, file = _checks(url, extras)
         for pulse in range(1 + _PULSES if deep else 1):
             if pulse:
                 # A server may explicitly close an idle connection. Never reconnect silently.
-                if not self.conn.sock or result.status != 200 or self.remaining() < 1:
+                if not self.conn.sock or result.status != 200:
                     break
                 result.reused = False
-                self.deadline += _PAUSE
-                self.arm()
                 before = time.monotonic()
                 time.sleep(_PAUSE)
                 self.idle += time.monotonic() - before
-            status, headers, body = self.request(url, _SESSION_LIMIT if session else 0, bool(pulse))
-            if not pulse:
-                result.status = status
-                result.primary_ms = (time.monotonic() - self.start) * 1000
-            if not matches(status, expected):
-                raise _Reject("status")
-            if session and status == 200:
-                try:
-                    valid = headers.get_content_type() == "application/json" and isinstance(json.loads(body), dict)
-                except (ValueError, RecursionError):
-                    valid = False
-                if not valid:
-                    raise _Reject("session")
-            if pulse == _PULSES:
-                result.reused = True
-        if github_images(url):
-            self.icon("avatar", _SMALL_AVATAR, "image/png", _png)
-            if not quick:
-                # Both sizes share the same origin. Reuse a live connection as a browser would.
-                self.icon("avatar", _AVATAR, "image/png", _png, reuse=bool(self.conn.sock))
-            self.icon("badge", _BADGE, "image/svg+xml", _svg)
-        if file and not quick:
-            result.stage, result.resource_status = ("raw" if file == _IMAGE else "file"), 0
-            start = time.monotonic()
-            target = file["url"]
-            if urlsplit(target).scheme != "https":
-                raise _Reject("url")
-            limit = _IMAGE["size"] if file == _IMAGE else 1048576
-            code, headers, body = self.request(target, limit)
-            if target == _IMAGE["url"] and code in (301, 302, 303, 307, 308):
-                if headers.get("Location") != _RAW:
-                    raise _Reject("redirect")
-                result.resource_status = 0
-                code, _, body = self.request(_RAW, limit)
-            if code != 200:
-                raise _Reject("status")
-            if hashlib.sha256(body).hexdigest() != file["sha256"].lower():
-                raise _Reject("integrity")
-            result.resource_ms[result.stage] = (time.monotonic() - start) * 1000
-        self.remaining()
-        result.ok = True
+            with self.window():
+                status, headers, body = self.request(url, limit, bool(pulse))
+                if not pulse:
+                    result.status = status
+                    result.primary_ms = (time.monotonic() - self.start) * 1000
+                if not matches(status, expected) or (limit and status != 200):
+                    raise _Reject("status")
+                if limit:
+                    try:
+                        valid = (headers.get_content_type() == "application/json"
+                                 and isinstance(json.loads(body), dict))
+                    except (ValueError, RecursionError):
+                        valid = False
+                    if not valid:
+                        raise _Reject("session")
+                if pulse == _PULSES:
+                    result.reused = True
+
+    def file(self, file, limit):
+        target = file["url"]
+        if urlsplit(target).scheme != "https":
+            raise _Reject("url")
+        code, headers, body = self.request(target, limit)
+        if file is _LARGE and code in (301, 302, 303, 307, 308):
+            if headers.get("Location") != _LARGE_RAW:
+                raise _Reject("redirect")
+            self.result.resource_status = 0
+            code, _, body = self.request(_LARGE_RAW, limit)
+        if code != 200:
+            raise _Reject("status")
+        if hashlib.sha256(body).hexdigest() != file["sha256"].lower():
+            raise _Reject("integrity")
+
+    def run(self, url, expected, deep, extras, quick, only):
+        for stage, limit in _stages(url, extras, quick, only).items():
+            if stage == "primary":
+                self.primary(url, expected, limit, deep and not only)
+                continue
+            with self.window(stage):
+                if stage == "avatar":
+                    self.icon(_SMALL_AVATAR, "image/png", _png)
+                elif stage == "avatar64":
+                    # In a full round the previous request used the same origin.
+                    self.icon(_AVATAR, "image/png", _png, reuse=bool(not only and self.conn.sock))
+                elif stage == "badge":
+                    self.icon(_BADGE, "image/svg+xml", _svg)
+                elif stage == "raw":
+                    self.file(_IMAGE, limit)
+                elif stage == "large":
+                    self.file(_LARGE, limit)
+                else:
+                    self.file(extras[urlsplit(url).hostname], limit)
+        self.result.ok = True
 
 
 def probe(port: int, url: str, expected: str, timeout: float, *, deep=False, route=None,
-          extras=None, quick=False) -> Result:
-    """Check a target and optionally attest each CONNECT via route(source_port, host)."""
+          extras=None, quick=False, only="") -> Result:
+    """Check a service or just the failed resource, attesting each CONNECT when requested."""
     check = _Check(port, timeout, route)
-    check.arm()
     result = check.result
     try:
-        check.run(url, expected, deep, extras, quick)
+        check.run(url, expected, deep, extras, quick, only)
     except _Reject as exc:
         result.reason = str(exc)
     except TimeoutError:
@@ -317,11 +374,8 @@ def probe(port: int, url: str, expected: str, timeout: float, *, deep=False, rou
     except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         result.reason = "invalid"
     finally:
-        check.timer.cancel()
         if check.conn:
             check.conn.close()
     end = time.monotonic()
-    if end >= check.deadline and result.reason != "route":
-        result.ok, result.reason = False, "timeout"
     result.elapsed = (end - check.start - check.idle) * 1000
     return result

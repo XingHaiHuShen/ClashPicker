@@ -2,7 +2,6 @@
   "core": "",
   "poll_seconds": 15,
   "candidates": 3,
-  "switch_gain": 0.25,
   "daily_mib": 192,
   "extras": {}
 }

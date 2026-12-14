@@ -15,7 +15,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, urlsplit
 
 import yaml
 
@@ -107,21 +107,6 @@ class Controller:
             self.call(path, "PUT", {"name": name})
         else:
             self.call(path, "DELETE")
-
-    def check_group(self, service, name):
-        """Test the selected proxy via Mihomo if another rule owns the service's test URL."""
-        path = "/proxies/" + quote(service.name, safe="")
-        query = urlencode(dict(url=service.url, timeout=int(service.timeout * 1000),
-                               expected=service.expected))
-        try:
-            reply = self.call(path + "/delay?" + query)
-            live = self.call(path)
-        except (OSError, http.client.HTTPException):
-            return False
-        health = (live.get("extra") or {}).get(service.url) or {}
-        return (live.get("now") == name == live.get("fixed") and bool(reply.get("delay"))
-                and health.get("alive") is True)
-
 
     def snapshot(self):
         profile = read_yaml(VERGE / "profiles.yaml")["current"]
