@@ -16,8 +16,9 @@ from urllib.parse import urlsplit
 
 
 _IMAGE = {
-    "url": "https://github.com/opencv/opencv/raw/71d3237a093b60a27601c20e9ee6c3e52154e8b1/samples/data/smarties.png",
-    "sha256": "ad3f751c053fdcf432687c1bc0e56a61a9119d2bb2ae29365f8aa6534fc77417",
+    "url": "https://github.com/opencv/opencv/raw/71d3237a093b60a27601c20e9ee6c3e52154e8b1/samples/data/tmpl.png",
+    "sha256": "ddb26d749566bc8e9b686a733459a47b219640cb4cb39e77f47fe48af9a51072",
+    "size": 5911,
 }
 _RAW = _IMAGE["url"].replace("github.com/", "raw.githubusercontent.com/").replace("/raw/", "/")
 _AVATAR = "https://avatars.githubusercontent.com/u/9919?s=64&v=4"
@@ -90,7 +91,7 @@ def estimate(url, deep=False, extras=None, *, quick=False):
     if github_images(url):
         total += (2 if quick else 3) * (16384 + _ICON_LIMIT)
     if file and not quick:
-        total += 32768 + (90815 if file == _IMAGE else 1048576)
+        total += 32768 + (_IMAGE["size"] if file == _IMAGE else 1048576)
     return total
 
 
@@ -281,7 +282,7 @@ class _Check:
             target = file["url"]
             if urlsplit(target).scheme != "https":
                 raise _Reject("url")
-            limit = 90815 if file == _IMAGE else 1048576
+            limit = _IMAGE["size"] if file == _IMAGE else 1048576
             code, headers, body = self.request(target, limit)
             if target == _IMAGE["url"] and code in (301, 302, 303, 307, 308):
                 if headers.get("Location") != _RAW:

@@ -21,6 +21,7 @@ STOP = RUN / "stop"
 LOG = logging.getLogger("ClashPicker")
 MATCH_CHECK = "https://cp.cloudflare.com/generate_204"
 IMAGE_INTERVAL = 90
+GITHUB_FULL_INTERVAL = 15 * 60
 
 
 def read_json(path):
@@ -277,8 +278,8 @@ class Picker:
             return "image-failed"
         return "failed"
 
-    def apply(self, api, s, ordered, recheck=False):
-        """Read, compare and read back for every attempt, including fallback candidates."""
+    def apply(self, api, s, ordered, recheck=False) -> str | None:
+        """Return the healthy selection, distinguishing a verified switch from a failed one."""
         self.activate(s.profile)
         expected = s.fixed
         switched = False
@@ -287,12 +288,12 @@ class Picker:
             live = api.snapshot().services.get(s.name)
             if self.stopping() or not live or live.revision != s.revision or live.fixed != expected:
                 LOG.info("%s 已变化，放弃本轮选择", s.name)
-                return False
+                return None
             n = live.nodes[name]
             if n.failed:
                 continue
             if live.fixed == name and live.now == name and not index and not recheck:
-                return True
+                return name
             if self.remaining() < self.estimate(n, s.url):
                 break
             if live.fixed != name:
@@ -308,18 +309,18 @@ class Picker:
             after = api.snapshot()
             seen = after.services.get(s.name)
             if not seen or seen.revision != s.revision or seen.fixed != name:
-                return False
+                return None
             result = self.verify(api, after, seen, n) if seen.now == name else "failed"
             final = api.snapshot().services.get(s.name)
             if not final or final.revision != s.revision or final.fixed != name:
-                return False
+                return None
             if result in {"ok", "group"} and final.now == name:
                 for key in suspects:
                     self.history.failure(s.key, key)
                 self.history.success(s.key, n.key)
                 if result == "ok":
                     LOG.info("%s 已确认优选和实际连接链", s.name)
-                return not switched or name == s.now
+                return name
             if result == "unverified":
                 # Repeating with another node cannot repair a route outside the selected group.
                 break
@@ -328,7 +329,7 @@ class Picker:
             elif result != "image-unknown":
                 self.history.failure(s.key, n.key)
         self.release(api, s.name, "验证未通过，恢复原生选择")
-        return False
+        return None
 
     def cycle(self, api, s, stable=0, dry=False):
         blocked = self.history.blocked(s.key)
@@ -368,13 +369,17 @@ class Picker:
         if dry:
             LOG.info("%s 试跑推荐 %s", s.name, ordered[0])
             return s.interval, 0
-        steady = self.apply(api, s, ordered, recheck=not stable)
+        chosen = self.apply(api, s, ordered, recheck=not stable)
         still_blocked = self.history.blocked(s.key)
         for name in results:
             key = s.nodes[name].key
             if key not in still_blocked:
                 self.history.success(s.key, key)
-        if not steady or s.now not in results:
+        if chosen and probes.github_images(s.url):
+            # A switch has already passed both the isolated and live full checks.
+            # Watch the active route in between instead of repeating the candidate batch.
+            return GITHUB_FULL_INTERVAL, stable + 1 if chosen == s.now else 1
+        if chosen != s.now or s.now not in results:
             return min(60, s.interval), 0
         stable += 1
         return min(3, 1 + stable // 2) * s.interval, stable
@@ -395,7 +400,9 @@ class Picker:
                 when, steady = 0, 0
                 self.image_due.pop(name, None)
                 self.image_tried.pop(name, None)
-                LOG.info("同步 %s，候选 %s，测速周期 %s 秒", name, len(group.nodes), group.interval)
+                LOG.info("同步 %s，候选 %s，内核测速周期 %s 秒", name, len(group.nodes), group.interval)
+                if probes.github_images(group.url):
+                    LOG.info("%s 图片巡检 %s 秒，完整检测 %s 秒", name, IMAGE_INTERVAL, GITHUB_FULL_INTERVAL)
             current = group.nodes.get(group.now)
             if steady and (not current or current.failed or (group.fixed and group.now != group.fixed)):
                 when, steady = 0, 0

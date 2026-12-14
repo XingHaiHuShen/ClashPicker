@@ -121,6 +121,17 @@ class ProbeTests(unittest.TestCase):
         self.assertLess(p.estimate(url, quick=True), p.estimate(url))
         self.assertGreater(p.estimate(url, quick=True), got.size)
 
+    def test_raw_sample_uses_the_same_small_limit_for_reading_and_budgeting(self):
+        url = "https://github.com/robots.txt"
+        self.assertEqual(p._IMAGE["size"], 5911)
+        self.assertEqual(p.estimate(url) - p.estimate(url, quick=True),
+                         16384 + p._ICON_LIMIT + 32768 + p._IMAGE["size"])
+        redirect = response(302, headers=f"Location: {p._RAW}\r\n")
+        oversized = response(length=p._IMAGE["size"] + 1)
+        got = self.check(response(), avatar(), avatar(), badge(), redirect, oversized, url=url)
+        self.assertEqual(got.detail, "raw-limit-200")
+        self.assertTrue(p._RAW.endswith("/tmpl.png"))
+
     def test_avatar_needs_complete_png_and_correct_mime(self):
         url = "https://github.com/robots.txt"
         image = png()
@@ -211,4 +222,4 @@ class ProbeTests(unittest.TestCase):
         result = self.check(url="https://example.org/test?sample=REDACT_ME")
         self.assertEqual(result.reason, "timeout")
         self.assertNotIn("REDACT_ME", repr(result))
-        self.assertGreater(p.estimate("https://github.com/"), 90815)
+        self.assertGreater(p.estimate("https://github.com/"), p._IMAGE["size"])

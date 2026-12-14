@@ -351,6 +351,76 @@ class PickerTests(unittest.TestCase):
         self.check.assert_not_called()
         self.assertEqual(self.api.selected, [("one", "x")])
 
+    def test_github_current_route_every_90s_and_full_every_15min(self):
+        self.github()
+        start = 1_760_000_000
+        with patch.object(cp.time, "time", return_value=start) as now:
+            self.picker.step(self.api)
+            self.assertEqual(self.picker.plan["one"][1:], (start + 900, 1))
+            self.assertEqual(self.picker.image_due["one"], start + 90)
+            self.probe.reset_mock()
+            self.check.reset_mock()
+            for second in range(1, 900):
+                now.return_value = start + second
+                self.picker.step(self.api)
+            self.probe.assert_not_called()
+            self.assertEqual(self.check.call_count, 9)
+            self.assertTrue(all(call.kwargs.get("quick") for call in self.check.call_args_list))
+            now.return_value = start + 900
+            self.picker.step(self.api)
+            self.assertEqual(self.probe.call_count, 3)
+            self.assertEqual(self.check.call_count, 9)
+            self.assertEqual(self.picker.plan["one"][1:], (start + 1800, 2))
+            self.assertEqual(self.picker.image_due["one"], start + 990)
+            self.assertEqual(self.api.selected, [("one", "x")])
+
+    def test_verified_github_switch_gets_light_watch_not_repeated_batches(self):
+        self.github()
+        self.api.data.services["one"].nodes["x"].delay = 1200
+        with patch.object(cp.time, "time", return_value=1_760_000_000) as now:
+            self.picker.step(self.api)
+            self.assertEqual(self.api.selected, [("one", "y")])
+            self.assertEqual(self.probe.call_count, 3)
+            self.assertFalse(self.check.call_args.kwargs.get("quick"))
+            self.assertEqual(self.picker.plan["one"][1:], (now.return_value + 900, 1))
+            now.return_value += 90
+            self.picker.step(self.api)
+            self.assertTrue(self.check.call_args.kwargs["quick"])
+            self.assertEqual(self.probe.call_count, 3)
+
+    def test_image_anomaly_forces_new_full_check_before_next_timer(self):
+        self.github()
+        with patch.object(cp.time, "time", return_value=1_760_000_000) as now:
+            self.picker.step(self.api)
+            self.probe.reset_mock()
+            now.return_value += 90
+            self.check.side_effect = ["image-failed", "ok"]
+            self.picker.step(self.api)
+            self.probe.assert_not_called()
+            self.picker.step(self.api)
+            self.assertEqual(self.probe.call_count, 3)
+            self.assertFalse(self.check.call_args.kwargs.get("quick"))
+            self.assertEqual(self.picker.plan["one"][1], now.return_value + 900)
+
+    def test_github_revision_and_failed_node_interrupt_long_interval(self):
+        self.github()
+        self.picker.step(self.api)
+        self.probe.reset_mock()
+        self.api.data.services["one"].revision = "v2"
+        self.picker.step(self.api)
+        self.assertEqual(self.probe.call_count, 3)
+        self.probe.reset_mock()
+        self.api.data.services["one"].nodes["x"].failed = True
+        self.picker.step(self.api)
+        self.assertEqual(self.probe.call_count, 2)
+        self.assertEqual(self.api.selected[-1], ("one", "y"))
+
+    def test_unverified_github_choice_does_not_wait_15_minutes(self):
+        s = self.github()
+        self.check.return_value = "unverified"
+        self.assertEqual(self.picker.cycle(self.api, s), (60, 0))
+        self.assertNotIn("one", self.picker.owned)
+
     def test_steady_backoff_and_quick_failure_recheck(self):
         self.assertEqual(self.picker.cycle(self.api, self.s), (120, 1))
         s = self.api.snapshot().services["one"]
