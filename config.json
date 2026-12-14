@@ -1,0 +1,12 @@
+{
+  "group": "GitHub",
+  "auto_group": "GitHub自动选择",
+  "core": "",
+  "probe_url": "https://github.com/opencv/opencv/raw/71d3237a093b60a27601c20e9ee6c3e52154e8b1/samples/data/smarties.png",
+  "sha256": "ad3f751c053fdcf432687c1bc0e56a61a9119d2bb2ae29365f8aa6534fc77417",
+  "interval": 300,
+  "timeout": 6,
+  "cooldown": 900,
+  "candidates": 3,
+  "switch_gain": 0.25
+}
