@@ -3,6 +3,11 @@ __pycache__/
 .venv/
 .env
 runtime/
+backup/
+*.sqlite3*
+*.db
+*.tmp
+*.bak
 *.log
 *.lnk
 *.yaml
